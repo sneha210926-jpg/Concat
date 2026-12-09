@@ -331,12 +331,15 @@ impl MediaBin {
                         false,
                     );
                 } else if let Some(error) = failures.first() {
-                    studio.warn(&probe_error(error));
+                    studio.notify(&probe_error(error), true);
                 } else {
                     studio.notify(&t("mediaBin.folderRefreshNoChanges"), false);
                 }
                 if failures.len() > 1 {
-                    studio.warn(&tf("mediaBin.folderRefreshWarnings", &[&failures.len().to_string()]));
+                    studio.notify(
+                        &tf("mediaBin.folderRefreshWarnings", &[&failures.len()]),
+                        true,
+                    );
                 }
             }
             MediaMsg::Imported(results) => {
