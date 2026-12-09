@@ -1873,6 +1873,8 @@ impl Studio {
         // counted on its own shelf under Generated. See MediaBin::shows.
         let items: Vec<&model::Media> = doc_view::bin(self.doc()).map(|(_, item)| item).collect();
         sync(&models.media, self.media.rows(self));
+        sync(&models.media_folders, self.media.folder_rows(self));
+        editor.set_media_selected_folder(self.media.selected_folder.clone().into());
         let imported = |kind: Option<model::MediaKind>| {
             items
                 .iter()
