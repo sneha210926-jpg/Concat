@@ -49,27 +49,24 @@ name: Build app
 # the export run included, without a tag or a release. Its bundles stay
 # artifacts of the run; nothing is published.
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - "src/**"
+      - ".github/workflows/build-app.yml"
   workflow_dispatch:
     inputs:
       ref:
         description: The ref to build (main when empty)
         type: string
         default: ""
-      windows_only:
-        description: Build just the Windows installer
-        type: boolean
-        default: true
   workflow_call:
     inputs:
       ref:
         description: The ref to build, when it is not the one this runs on
         type: string
         default: ""
-      windows_only:
-        description: Build only the Windows installer
-        type: boolean
-        required: false
-        default: false
     secrets:
       APPLE_CERTIFICATE_P12:
         description: Base64 of a Developer ID Application .p12
@@ -129,7 +126,6 @@ env:
 
 jobs:
   app:
-    if: ${{ inputs.windows_only != true || matrix.platform == 'windows' }}
     name: ${{ matrix.platform }}-${{ matrix.arch }}
     strategy:
       fail-fast: false
