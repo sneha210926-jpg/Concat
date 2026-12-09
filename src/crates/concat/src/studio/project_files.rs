@@ -199,6 +199,7 @@ impl Studio {
                 self.selection.clear();
                 self.transition_selected = None;
                 self.media.selected.clear();
+                self.media.reset_folder_import();
                 self.playhead = 0.0;
                 self.handle(crate::panes::Msg::Timeline(
                     crate::panes::timeline::TimelineMsg::Reset,
