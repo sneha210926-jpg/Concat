@@ -73,6 +73,8 @@ export global Editor {
 
     // ── the library ──
     in-out property <[MediaItemData]> media;
+    in-out property <[MediaFolderData]> media-folders;
+    in-out property <string> media-selected-folder;
     in-out property <[TemplateCardData]> templates;
     in-out property <int> media-count-all;
     in-out property <int> media-count-video;
@@ -92,6 +94,7 @@ export global Editor {
 
     callback import-media-folder();
     callback media-refresh-folder();
+    callback media-folder-selected(path: string);
     callback media-filter-changed(filter: MediaFilter);
     callback media-sort-changed(index: int);
     callback media-select(id: int, toggle: bool, range: bool);
