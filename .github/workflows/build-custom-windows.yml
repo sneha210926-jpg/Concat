@@ -1,0 +1,20 @@
+name: Build custom Windows installer
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "src/**"
+      - ".github/workflows/build-app.yml"
+      - ".github/workflows/build-custom-windows.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    uses: ./.github/workflows/build-app.yml
+    with:
+      ref: ${{ github.sha }}
+      windows_only: true
