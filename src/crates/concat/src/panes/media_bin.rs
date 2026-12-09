@@ -228,7 +228,6 @@ impl MediaBin {
                     self.folder_fingerprints.clear();
                 }
                 self.import_root = Some(root.clone());
-                self.selected_folder.clear();
                 spawn_in_project(
                     move || scan_folder(root),
                     |studio, _, _, result| studio.handle(Msg::Media(MediaMsg::FolderImported(result))),
@@ -321,7 +320,7 @@ impl MediaBin {
                 }
                 if added > 0 || moved > 0 {
                     studio.notify(
-                        &tf("mediaBin.folderRefreshDone", &[&added.to_string(), &moved.to_string()]),
+                        &tf("mediaBin.folderRefreshDone", &[&added, &moved]),
                         false,
                     );
                 } else if let Some(error) = failures.first() {
@@ -578,7 +577,8 @@ struct FolderFile {
 }
 
 #[derive(Clone, Debug)]
-struct FolderScan {
+/// The result of scanning the remembered folder for media.
+pub struct FolderScan {
     root: PathBuf,
     files: Vec<FolderFile>,
     failures: Vec<String>,
