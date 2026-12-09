@@ -11,7 +11,7 @@
 //! controller's art store. An import probes on a worker and comes back
 //! as [`MediaMsg::Imported`], one batch of `AddMedia` commands.
 
-use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
+use std::collections::{hash_map::DefaultHasher, BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ use crate::host::{probe_error, spawn_in_project};
 use crate::i18n::{t, tf};
 use crate::panes::Msg;
 use crate::studio::Studio;
-use crate::ui::{MediaFilter, MediaItemData, MediaKind};
+use crate::ui::{MediaFilter, MediaFolderData, MediaItemData, MediaKind};
 
 /// Everything that can happen to the bin.
 #[derive(Clone, Debug)]
@@ -65,6 +65,8 @@ pub enum MediaMsg {
     ImportFolder(PathBuf),
     /// Re-scan the last imported folder for new, removed, or moved assets.
     RefreshFolder,
+    /// The virtual folder selected in the Media Bin; empty means all folders.
+    FolderChanged(String),
     /// A background folder scan is complete.
     FolderImported(FolderScan),
     /// A regular file import's worker is done probing.
@@ -101,6 +103,8 @@ pub struct MediaBin {
     /// through the card in the visible order (#696).
     anchor: Option<String>,
     pub filter: MediaFilter,
+    /// The source folder the Media Bin is narrowed to, empty for all folders.
+    pub selected_folder: String,
     /// The folder the person last imported; Refresh scans this folder again.
     pub(crate) import_root: Option<PathBuf>,
     /// File identity hints from the last scan, used to recognise renames/moves.
@@ -124,6 +128,7 @@ impl Default for MediaBin {
             selected: HashSet::new(),
             anchor: None,
             filter: MediaFilter::All,
+            selected_folder: String::new(),
             import_root: None,
             folder_fingerprints: HashMap::new(),
             sort: 0,
@@ -140,6 +145,7 @@ impl MediaBin {
         match msg {
             MediaMsg::FilterChanged(filter) => self.filter = filter,
             MediaMsg::SortChanged(index) => self.sort = (index.max(0) as usize).min(2),
+            MediaMsg::FolderChanged(path) => self.selected_folder = path,
             MediaMsg::Select { row, toggle, range } => {
                 let Some(id) = self
                     .by_row(studio.committed(), row)
@@ -228,6 +234,7 @@ impl MediaBin {
                     self.folder_fingerprints.clear();
                 }
                 self.import_root = Some(root.clone());
+                self.selected_folder.clear();
                 spawn_in_project(
                     move || scan_folder(root),
                     |studio, _, _, result| studio.handle(Msg::Media(MediaMsg::FolderImported(result))),
@@ -384,6 +391,7 @@ impl MediaBin {
     pub fn reset_folder_import(&mut self) {
         self.import_root = None;
         self.folder_fingerprints.clear();
+        self.selected_folder.clear();
     }
 
     /// Gives every media item the integer row Slint knows it by. New items
@@ -483,8 +491,18 @@ impl MediaBin {
 
     /// The items the bin shows, filtered and in the chosen order.
     fn visible<'a>(&self, doc: &'a Model) -> Vec<Card<'a>> {
+        let selected_folder = Path::new(&self.selected_folder);
         let mut visible: Vec<Card<'a>> = cards(doc)
             .filter(|item| Self::shows(self.filter, item))
+            .filter(|item| {
+                // Generated media has no source-library folder, so keep it
+                // on its existing Generated shelf regardless of this view.
+                item.origin.is_some()
+                    || self.selected_folder.is_empty()
+                    || Path::new(&item.path)
+                        .parent()
+                        .is_some_and(|parent| parent.starts_with(selected_folder))
+            })
             .collect();
         match self.sort {
             // Added: the import order, as the document keeps it.
@@ -505,6 +523,82 @@ impl MediaBin {
             _ => {}
         }
         visible
+    }
+
+    /// Source folders in the bin, reconstructed from the paths already kept
+    /// in the project. Each directory's count includes media in its children,
+    /// so selecting a parent includes its whole subtree.
+    pub fn folder_rows(&self, studio: &Studio) -> Vec<MediaFolderData> {
+        let doc = studio.committed();
+        let parents: Vec<PathBuf> = cards(doc)
+            .filter(|item| item.origin.is_none() && !item.path.is_empty())
+            .filter_map(|item| Path::new(&item.path).parent().map(Path::to_path_buf))
+            .collect();
+        if parents.is_empty() {
+            return Vec::new();
+        }
+
+        let common = common_ancestor(&parents);
+        let mut counts: BTreeMap<PathBuf, usize> = BTreeMap::new();
+        if let Some(root) = common.as_deref() {
+            for parent in &parents {
+                let mut directory = parent.as_path();
+                loop {
+                    if !directory.starts_with(root) {
+                        break;
+                    }
+                    *counts.entry(directory.to_path_buf()).or_default() += 1;
+                    if directory == root {
+                        break;
+                    }
+                    let Some(up) = directory.parent() else {
+                        break;
+                    };
+                    if up == directory {
+                        break;
+                    }
+                    directory = up;
+                }
+            }
+        } else {
+            // Assets from unrelated roots (for example, different Windows
+            // drives) remain as a flat list instead of listing drive ancestry.
+            for parent in &parents {
+                *counts.entry(parent.clone()).or_default() += 1;
+            }
+        }
+
+        let mut folders: Vec<MediaFolderData> = counts
+            .into_iter()
+            .map(|(path, count)| {
+                let depth = common
+                    .as_deref()
+                    .and_then(|root| path.strip_prefix(root).ok())
+                    .map_or(0, |relative| relative.components().count() as i32);
+                let label = if common.is_none() {
+                    path.display().to_string()
+                } else {
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string())
+                };
+                MediaFolderData {
+                    path: path.to_string_lossy().into_owned().into(),
+                    label: label.into(),
+                    depth,
+                    count: count as i32,
+                    selected: self.selected_folder == path.to_string_lossy().to_string(),
+                }
+            })
+            .collect();
+        let components = |path: &str| {
+            Path::new(path)
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+                .collect::<Vec<_>>()
+        };
+        folders.sort_by(|a, b| components(a.path.as_str()).cmp(&components(b.path.as_str())));
+        folders
     }
 
     /// The cards, as Slint shows them.
@@ -748,6 +842,20 @@ fn is_supported_media_file(path: &Path) -> bool {
     crate::IMPORT_MEDIA_EXTENSIONS
         .iter()
         .any(|known| extension.eq_ignore_ascii_case(known))
+}
+
+/// The deepest directory every media parent belongs to. `None` means
+/// the assets span unrelated roots (for example, different Windows drives).
+fn common_ancestor(paths: &[PathBuf]) -> Option<PathBuf> {
+    let mut common = paths.first()?.clone();
+    for path in paths.iter().skip(1) {
+        while !path.starts_with(&common) {
+            if !common.pop() {
+                return None;
+            }
+        }
+    }
+    Some(common)
 }
 
 /// The document's kind as the card's. A kind a later build wrote shows
