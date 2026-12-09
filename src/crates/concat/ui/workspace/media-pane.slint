@@ -1611,7 +1611,8 @@ export component MediaPane inherits Rectangle {
     callback captions-import-srt();
     callback captions-export-srt();
 
-    callback import-media();
+    callback import-folder();
+    callback refresh-folder();
     callback filter-changed(filter: MediaFilter);
     /// The sort dropdown beside the import button picked a new order.
     callback sort-changed(index: int);
@@ -2322,13 +2323,22 @@ export component MediaPane inherits Rectangle {
                     // the gap between, which is the only part of the row with
                     // any give in it.
                     ImportButton {
-                        // The row holds one other control, and two controls
-                        // side by side at two different heights read as two
-                        // rows that failed to line up.
                         height: Theme.h;
                         horizontal-stretch: 0;
+                        label: I18n.t("mediaPane.importFolder");
+                        glyph: Glyph.folder;
                         busy: root.importing;
-                        clicked => { root.import-media(); }
+                        busy-label: I18n.t("mediaPane.importingFolder");
+                        clicked => { root.import-folder(); }
+                    }
+                    ImportButton {
+                        height: Theme.h;
+                        horizontal-stretch: 0;
+                        label: I18n.t("mediaPane.refresh");
+                        glyph: Glyph.rotate;
+                        busy: root.importing;
+                        busy-label: I18n.t("mediaPane.refreshing");
+                        clicked => { root.refresh-folder(); }
                     }
                     Rectangle { horizontal-stretch: 1; }
                     // Sort, and sort only: narrowing the bin by kind is the
