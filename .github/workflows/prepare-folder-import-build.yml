@@ -1,0 +1,59 @@
+name: Prepare modified Concat and start Windows build
+
+on:
+  push:
+    branches:
+      - folder-import-refresh
+    paths:
+      - ".github/patches/folder-import-refresh.patch.gz"
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  apply-and-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the fork branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref_name }}
+          persist-credentials: true
+
+      - name: Apply folder import and refresh changes
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import gzip
+          import os
+          from pathlib import Path
+
+          archive = Path(".github/patches/folder-import-refresh.patch.gz")
+          patch = gzip.decompress(archive.read_bytes())
+          destination = Path(os.environ["RUNNER_TEMP"]) / "folder-import-refresh.patch"
+          destination.write_bytes(patch)
+          print(f"Prepared patch: {len(patch):,} bytes")
+          PY
+          git apply --check "$RUNNER_TEMP/folder-import-refresh.patch"
+          git apply "$RUNNER_TEMP/folder-import-refresh.patch"
+
+      - name: Commit the modified application source
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "feat(media): import folders and refresh media bin"
+          git push origin "HEAD:$GITHUB_REF_NAME"
+
+      - name: Trigger the Concat Windows installer build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh workflow run build-app.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref "$GITHUB_REF_NAME" \
+            -f ref="$GITHUB_REF_NAME"
