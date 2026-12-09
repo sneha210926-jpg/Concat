@@ -1152,6 +1152,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     editor.on_media_refresh_folder(on_window!(|state| {
         state.handle(Msg::Media(MediaMsg::RefreshFolder));
     }));
+    editor.on_media_folder_selected(on_window!(|state, path: SharedString| {
+        state.handle(Msg::Media(MediaMsg::FolderChanged(path.to_string())));
+    }));
     // Font files, the way media files come in: the system's picker, and
     // the answer later, on the window's thread.
     editor.on_text_style_default(on_window!(|state| {
