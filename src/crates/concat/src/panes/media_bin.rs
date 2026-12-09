@@ -11,8 +11,11 @@
 //! controller's art store. An import probes on a worker and comes back
 //! as [`MediaMsg::Imported`], one batch of `AddMedia` commands.
 
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use concat_doc::commands::Command;
 use concat_doc::model::{self, Media, MediaId, MediaOrigin, Model};
@@ -56,9 +59,15 @@ pub enum MediaMsg {
     SelectAll,
     Remove(i32),
     RemoveSelected,
-    /// Files picked, dropped or handed over by the platform.
+    /// Files picked or dropped by the platform.
     Import(Vec<PathBuf>),
-    /// The import's worker is done probing.
+    /// The one folder selected by the Import Folder control.
+    ImportFolder(PathBuf),
+    /// Re-scan the last imported folder for new, removed, or moved assets.
+    RefreshFolder,
+    /// A background folder scan is complete.
+    FolderImported(FolderScan),
+    /// A regular file import's worker is done probing.
     Imported(Vec<Result<MediaSummary, String>>),
     /// Everything selected goes on the timeline at the playhead.
     AddSelectedAtPlayhead,
@@ -92,6 +101,10 @@ pub struct MediaBin {
     /// through the card in the visible order (#696).
     anchor: Option<String>,
     pub filter: MediaFilter,
+    /// The folder the person last imported; Refresh scans this folder again.
+    pub(crate) import_root: Option<PathBuf>,
+    /// File identity hints from the last scan, used to recognise renames/moves.
+    folder_fingerprints: HashMap<String, FileFingerprint>,
     /// 0 = Added, 1 = Name, 2 = Kind
     pub sort: usize,
     /// The cards' pictures by media id.
@@ -111,6 +124,8 @@ impl Default for MediaBin {
             selected: HashSet::new(),
             anchor: None,
             filter: MediaFilter::All,
+            import_root: None,
+            folder_fingerprints: HashMap::new(),
             sort: 0,
             thumbs: HashMap::new(),
             waves: Default::default(),
@@ -194,13 +209,129 @@ impl MediaBin {
                 }
                 spawn_in_project(
                     move || {
-                        paths
-                            .iter()
-                            .map(|path| media::probe(&path.to_string_lossy()))
+                        expand_import_paths(paths)
+                            .into_iter()
+                            .map(|path| match path {
+                                Ok(path) => media::probe(&path.to_string_lossy()),
+                                Err(error) => Err(error),
+                            })
                             .collect::<Vec<_>>()
                     },
                     |studio, _, _, results| studio.handle(Msg::Media(MediaMsg::Imported(results))),
                 );
+            }
+            MediaMsg::ImportFolder(root) => {
+                if studio.session.is_none() {
+                    return;
+                }
+                if self.import_root.as_deref() != Some(root.as_path()) {
+                    self.folder_fingerprints.clear();
+                }
+                self.import_root = Some(root.clone());
+                self.selected_folder.clear();
+                spawn_in_project(
+                    move || scan_folder(root),
+                    |studio, _, _, result| studio.handle(Msg::Media(MediaMsg::FolderImported(result))),
+                );
+            }
+            MediaMsg::RefreshFolder => {
+                if studio.session.is_none() {
+                    return;
+                }
+                let Some(root) = self.import_root.clone() else {
+                    studio.notify(&t("mediaBin.refreshNeedsFolder"), true);
+                    return;
+                };
+                spawn_in_project(
+                    move || scan_folder(root),
+                    |studio, _, _, result| studio.handle(Msg::Media(MediaMsg::FolderImported(result))),
+                );
+            }
+            MediaMsg::FolderImported(scan) => {
+                let scanned_paths: HashSet<String> = scan
+                    .files
+                    .iter()
+                    .map(|file| path_key(&file.path))
+                    .collect();
+                let existing: HashMap<String, MediaId> = cards(studio.committed())
+                    .filter(|card| card.origin.is_none() && !card.path.is_empty())
+                    .map(|card| (path_key(Path::new(&card.path)), card.media))
+                    .collect();
+
+                // If an old file vanished from the tree but a new file has the
+                // same size, timestamps and sampled bytes, treat it as a move
+                // or rename. UpdateMediaPath keeps every timeline reference.
+                let mut moved_candidates: HashMap<FileFingerprint, Vec<(String, MediaId)>> =
+                    HashMap::new();
+                for (old_path, fingerprint) in &self.folder_fingerprints {
+                    if scanned_paths.contains(old_path) || Path::new(old_path).exists() {
+                        continue;
+                    }
+                    if let Some(media_id) = existing.get(old_path) {
+                        moved_candidates
+                            .entry(fingerprint.clone())
+                            .or_default()
+                            .push((old_path.clone(), *media_id));
+                    }
+                }
+
+                let mut next_fingerprints = HashMap::new();
+                let mut commands = Vec::new();
+                let mut failures = scan.failures;
+                let mut added = 0usize;
+                let mut moved = 0usize;
+                for file in scan.files {
+                    let key = path_key(&file.path);
+                    next_fingerprints.insert(key.clone(), file.fingerprint.clone());
+                    let summary = match file.summary {
+                        Ok(summary) => summary,
+                        Err(error) => {
+                            failures.push(error);
+                            continue;
+                        }
+                    };
+                    if existing.contains_key(&key) {
+                        continue;
+                    }
+                    let matches = moved_candidates.get(&file.fingerprint);
+                    if let Some(matches) = matches.filter(|matches| matches.len() == 1) {
+                        let (old_path, media_id) = &matches[0];
+                        if !Path::new(old_path).exists() {
+                            commands.push(Command::UpdateMediaPath {
+                                media: *media_id,
+                                path: summary.path.clone(),
+                            });
+                            moved += 1;
+                            continue;
+                        }
+                    }
+                    commands.push(Command::AddMedia {
+                        media: summary.to_new_media(),
+                    });
+                    added += 1;
+                }
+
+                // Do not discard the last known file identities when the root
+                // itself is unavailable (for example, an unplugged drive).
+                if scan.root.is_dir() {
+                    self.folder_fingerprints = next_fingerprints;
+                }
+                if !commands.is_empty() {
+                    studio.apply(Command::Batch { commands });
+                }
+                if added > 0 || moved > 0 {
+                    studio.notify(
+                        &tf("mediaBin.folderRefreshDone", &[&added.to_string(), &moved.to_string()]),
+                        false,
+                    );
+                } else if let Some(error) = failures.first() {
+                    studio.warn(&probe_error(error));
+                } else {
+                    studio.notify(&t("mediaBin.folderRefreshNoChanges"), false);
+                }
+                if failures.len() > 1 {
+                    studio.warn(&tf("mediaBin.folderRefreshWarnings", &[&failures.len().to_string()]));
+                }
             }
             MediaMsg::Imported(results) => {
                 let mut commands = Vec::new();
@@ -248,6 +379,12 @@ impl MediaBin {
                 });
             }
         }
+    }
+
+    /// Stops carrying the previous project's source folder into the next.
+    pub fn reset_folder_import(&mut self) {
+        self.import_root = None;
+        self.folder_fingerprints.clear();
     }
 
     /// Gives every media item the integer row Slint knows it by. New items
@@ -404,7 +541,7 @@ impl MediaBin {
                 };
                 MediaItemData {
                     id: *self.rows.get(&item.id).unwrap_or(&0),
-                    name: item.name.as_str().into(),
+                    name: display_media_name(self.import_root.as_deref(), item).into(),
                     kind: media_kind_of(&item.kind),
                     duration,
                     format: std::path::Path::new(&item.path)
@@ -421,6 +558,196 @@ impl MediaBin {
             })
             .collect()
     }
+}
+
+
+/// A small fingerprint is enough to recognise a moved/renamed file without
+/// reading a multi-gigabyte video in full.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct FileFingerprint {
+    length: u64,
+    modified_ns: u128,
+    sample_hash: u64,
+}
+
+#[derive(Clone, Debug)]
+struct FolderFile {
+    path: PathBuf,
+    fingerprint: FileFingerprint,
+    summary: Result<MediaSummary, String>,
+}
+
+#[derive(Clone, Debug)]
+struct FolderScan {
+    root: PathBuf,
+    files: Vec<FolderFile>,
+    failures: Vec<String>,
+}
+
+fn scan_folder(root: PathBuf) -> FolderScan {
+    let mut files = Vec::new();
+    let mut failures = Vec::new();
+    for entry in expand_import_paths(vec![root.clone()]) {
+        let path = match entry {
+            Ok(path) => path,
+            Err(error) => {
+                failures.push(error);
+                continue;
+            }
+        };
+        let fingerprint = match file_fingerprint(&path) {
+            Ok(fingerprint) => fingerprint,
+            Err(error) => {
+                failures.push(error);
+                continue;
+            }
+        };
+        let summary = media::probe(&path.to_string_lossy());
+        files.push(FolderFile {
+            path,
+            fingerprint,
+            summary,
+        });
+    }
+    FolderScan {
+        root,
+        files,
+        failures,
+    }
+}
+
+fn file_fingerprint(path: &Path) -> Result<FileFingerprint, String> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| format!("could not inspect {}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("could not inspect {}: {error}", path.display()))?;
+    let length = metadata.len();
+    let modified_ns = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_nanos());
+
+    let mut hasher = DefaultHasher::new();
+    let mut sample = [0u8; 32 * 1024];
+    let read = file
+        .read(&mut sample)
+        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    sample[..read].hash(&mut hasher);
+    if length > sample.len() as u64 {
+        file.seek(SeekFrom::End(-(sample.len() as i64)))
+            .map_err(|error| format!("could not seek {}: {error}", path.display()))?;
+        let read = file
+            .read(&mut sample)
+            .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+        sample[..read].hash(&mut hasher);
+    }
+    Ok(FileFingerprint {
+        length,
+        modified_ns,
+        sample_hash: hasher.finish(),
+    })
+}
+
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+}
+
+fn display_media_name(root: Option<&Path>, item: &Media) -> String {
+    let path = Path::new(&item.path);
+    if let Some(root) = root {
+        if let Ok(relative) = path.strip_prefix(root) {
+            return relative.to_string_lossy().replace('\\', " › ").replace('/', " › ");
+        }
+    }
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| item.name.clone())
+}
+
+/// Walks a selected folder recursively, skips unsupported files and does not
+/// follow symbolic links or special filesystem entries.
+fn expand_import_paths(paths: Vec<PathBuf>) -> Vec<Result<PathBuf, String>> {
+    let mut expanded = Vec::new();
+    let mut seen_files = HashSet::new();
+    let mut visited_dirs = HashSet::new();
+    for path in paths {
+        match std::fs::metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => {
+                let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if visited_dirs.insert(canonical) {
+                    collect_directory(&path, &mut visited_dirs, &mut seen_files, &mut expanded);
+                }
+            }
+            Ok(_) if is_supported_media_file(&path) => {
+                if seen_files.insert(path.clone()) {
+                    expanded.push(Ok(path));
+                }
+            }
+            Ok(_) => {}
+            Err(error) => expanded.push(Err(format!("could not open {}: {error}", path.display()))),
+        }
+    }
+    expanded
+}
+
+fn collect_directory(
+    directory: &Path,
+    visited_dirs: &mut HashSet<PathBuf>,
+    seen_files: &mut HashSet<PathBuf>,
+    output: &mut Vec<Result<PathBuf, String>>,
+) {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) => {
+            output.push(Err(format!("could not read folder {}: {error}", directory.display())));
+            return;
+        }
+    };
+    let mut entries: Vec<_> = entries.collect();
+    entries.sort_by_key(|entry| {
+        entry
+            .as_ref()
+            .map(|entry| entry.file_name().to_string_lossy().to_lowercase())
+            .unwrap_or_default()
+    });
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                output.push(Err(format!("could not list folder {}: {error}", directory.display())));
+                continue;
+            }
+        };
+        let path = entry.path();
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                output.push(Err(format!("could not inspect {}: {error}", path.display())));
+                continue;
+            }
+        };
+        if file_type.is_dir() {
+            let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if visited_dirs.insert(canonical) {
+                collect_directory(&path, visited_dirs, seen_files, output);
+            }
+        } else if file_type.is_file() && is_supported_media_file(&path) && seen_files.insert(path.clone()) {
+            output.push(Ok(path));
+        }
+    }
+}
+
+fn is_supported_media_file(path: &Path) -> bool {
+    let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
+        return false;
+    };
+    crate::IMPORT_MEDIA_EXTENSIONS
+        .iter()
+        .any(|known| extension.eq_ignore_ascii_case(known))
 }
 
 /// The document's kind as the card's. A kind a later build wrote shows
