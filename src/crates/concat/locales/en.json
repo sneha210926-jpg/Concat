@@ -382,6 +382,8 @@
   "mediaPane.dropToImport": "Drop video and audio files anywhere in the window to import them.",
   "mediaPane.filter": "filter",
   "mediaPane.filters": "Filters",
+  "mediaPane.folders": "Folders",
+  "mediaPane.allFolders": "All folders",
   "mediaPane.generated": "Generated",
   "mediaPane.images": "Images",
   "mediaPane.import": "Import",
