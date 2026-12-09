@@ -109,6 +109,8 @@ export component Seat inherits Rectangle {
             pane-removed => { root.removed(); }
 
             items: Editor.media;
+            folders: Editor.media-folders;
+            selected-folder: Editor.media-selected-folder;
             templates: Editor.templates;
             count-all: Editor.media-count-all;
             count-video: Editor.media-count-video;
@@ -138,6 +140,7 @@ export component Seat inherits Rectangle {
 
             import-folder => { Editor.import-media-folder(); }
             refresh-folder => { Editor.media-refresh-folder(); }
+            folder-selected(path) => { Editor.media-folder-selected(path); }
             filter-changed(filter) => { Editor.media-filter-changed(filter); }
             sort-changed(index) => { Editor.media-sort-changed(index); }
             floor-pressed => {
