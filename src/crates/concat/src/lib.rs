@@ -1129,22 +1129,29 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     editor.on_media_remove_selected(on_window!(|state| {
         state.handle(Msg::Media(MediaMsg::RemoveSelected));
     }));
-    // Not through the handler macro: nothing here changes the state, and
-    // the dialog is asked on a turn of its own with the studio unborrowed;
-    // a phone's picker is another screen, and its files come back later.
-    // See `host::pick_files_then`.
-    editor.on_import_media(|| {
+    // The folder picker is opened on its own event-loop turn, with no
+    // Studio borrow held while the native dialog is visible.
+    editor.on_import_media_folder(|| {
         Shell::with(|shell, _| {
             if shell.studio.borrow().session.is_none() {
                 return;
             }
-            host::pick_files_then(
-                i18n::t("lib.importMedia"),
-                Some((i18n::t("common.media"), IMPORT_MEDIA_EXTENSIONS)),
-                |studio, _, _, paths| studio.handle(Msg::Media(MediaMsg::Import(paths))),
+            let title = i18n::t("mediaPane.importFolder");
+            let start = std::env::current_dir()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            host::after_dialog(
+                move || platform::pick_folder(&title, &start),
+                |studio, _, _, folder| {
+                    studio.handle(Msg::Media(MediaMsg::ImportFolder(folder)));
+                },
             );
         });
     });
+    editor.on_media_refresh_folder(on_window!(|state| {
+        state.handle(Msg::Media(MediaMsg::RefreshFolder));
+    }));
     // Font files, the way media files come in: the system's picker, and
     // the answer later, on the window's thread.
     editor.on_text_style_default(on_window!(|state| {
