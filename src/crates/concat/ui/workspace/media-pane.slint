@@ -61,6 +61,14 @@ export struct MediaItemData {
     preparing: float,
 }
 
+export struct MediaFolderData {
+    path: string,
+    label: string,
+    depth: int,
+    count: int,
+    selected: bool,
+}
+
 export struct TemplateCardData {
     path: string,
     name: string,
@@ -1559,11 +1567,57 @@ component Empty inherits VerticalLayout {
     }
 }
 
+// A directory inferred from imported media's original source paths.
+// Indentation follows the source tree; clicking a parent includes its children.
+component MediaFolderRow inherits Rectangle {
+    in property <MediaFolderData> folder;
+    callback clicked();
+
+    height: 24px;
+    border-radius: Theme.r-sm;
+    background: root.folder.selected ? Theme.field-active
+        : touch.has-hover ? Theme.field
+        : Colors.transparent;
+
+    HorizontalLayout {
+        padding-left: 8px + Math.min(root.folder.depth, 8) * 10px;
+        padding-right: 6px;
+        spacing: 5px;
+        Icon {
+            glyph: Glyph.folder;
+            size: 12px;
+            tint: root.folder.selected ? Theme.fg : Theme.fg-dim;
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: root.folder.label;
+            color: root.folder.selected ? Theme.fg : Theme.fg-muted;
+            font-size: Theme.fs-sm;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.folder.count > 0: Text {
+            text: "\\{root.folder.count}";
+            color: Theme.fg-dim;
+            font-family: Theme.font-technical;
+            font-size: Theme.fs-xs;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 export component MediaPane inherits Rectangle {
     /// The bin, already narrowed to `filter`. Filtering happens on the Rust
     /// side because a Slint model cannot be filtered in the language, and
     /// filtering inside the `for` would leave holes in the grid's indices.
     in property <[MediaItemData]> items;
+    in property <[MediaFolderData]> folders;
+    in property <string> selected-folder;
     in property <int> count-all;
     in property <int> count-video;
     in property <int> count-audio;
@@ -1613,6 +1667,7 @@ export component MediaPane inherits Rectangle {
 
     callback import-folder();
     callback refresh-folder();
+    callback folder-selected(path: string);
     callback filter-changed(filter: MediaFilter);
     /// The sort dropdown beside the import button picked a new order.
     callback sort-changed(index: int);
@@ -1708,6 +1763,7 @@ export component MediaPane inherits Rectangle {
     /// fit. See `strip`.
     property <length> strip-floor: Math.min(0px, strip.width - strip.content-width);
     property <bool> categories-open: true;
+    property <bool> folders-open: true;
     property <bool> generated-open: true;
     property <bool> text-open: true;
     property <bool> captions-open: true;
@@ -2022,6 +2078,24 @@ export component MediaPane inherits Rectangle {
                             count: root.count-images;
                             current: root.filter == MediaFilter.images;
                             clicked => { root.narrow(MediaFilter.images); }
+                        }
+
+                        if root.filter != MediaFilter.speech && root.filter != MediaFilter.processed && root.folders.length > 0: CategoryHeading {
+                            height: 26px;
+                            title: I18n.t("mediaPane.folders");
+                            open: root.folders-open;
+                            toggled => { root.folders-open = !root.folders-open; }
+                        }
+                        if root.filter != MediaFilter.speech && root.filter != MediaFilter.processed && root.folders.length > 0 && root.folders-open: CategoryRow {
+                            height: 24px;
+                            label: I18n.t("mediaPane.allFolders");
+                            count: root.count-all;
+                            current: root.selected-folder == "";
+                            clicked => { root.folder-selected(""); }
+                        }
+                        if root.filter != MediaFilter.speech && root.filter != MediaFilter.processed && root.folders-open: for folder in root.folders: MediaFolderRow {
+                            folder: folder;
+                            clicked => { root.folder-selected(folder.path); }
                         }
 
                         // What the editor made rather than the user
